@@ -62,6 +62,54 @@ def _part_fileid(base_fileid: str, i: int) -> str:
     return base_fileid if i == 0 else f"{base_fileid}.part{i}"
 
 
+def _upload_chunked(env: str, token: str, cloud_path: str, gz: bytes,
+                    extra_manifest: Optional[dict] = None) -> tuple[str, dict]:
+    """把已经 gzip 过的字节按 _CHUNK_SIZE 拆块上传 + 写 manifest，push_db 和
+    backup_db 共用（之前 backup_db 整块传一个几 MB 的文件，跨境带宽一抖就超时
+    ——见模块顶部注释，拆块是本模块已验证过的抗抖动方案，这里抽出来复用）。
+
+    extra_manifest 会先并进 manifest 再写（push_db 用它多存一个版本戳
+    pushed_at；backup_db 不传，manifest 就只有 parts/sha256）。
+
+    返回 (file_id, manifest)：file_id 是块 0（沿用主路径）的 cloud file_id。
+    """
+    parts = [gz[i:i + _CHUNK_SIZE] for i in range(0, len(gz), _CHUNK_SIZE)] or [b""]
+    part_hashes = []
+    fid = ""
+    for i, part in enumerate(parts):
+        pf = wxcloud.upload(env, token, _part_path(cloud_path, i), part)
+        part_hashes.append(hashlib.sha256(part).hexdigest())
+        if i == 0:
+            fid = pf
+    manifest = {**(extra_manifest or {}), "parts": len(parts), "sha256": part_hashes}
+    try:
+        wxcloud.upload(env, token, cloud_path + ".meta.json",
+                       json.dumps(manifest).encode("utf-8"))
+    except Exception as exc:
+        logger.warning("_upload_chunked: meta 上传失败 (%s，不影响已传的块): %s", cloud_path, exc)
+    return fid, manifest
+
+
+# 删旧文件（备份轮转 / push 时清理多余尾块）时最多猜这么多块——真实块数早已
+# 未知（旧文件没留着 manifest，也不值得为删除专门去读），删不存在的 fileid
+# 不算错（见 wxcloud.delete），所以宁可多猜几个也不漏删。
+_MAX_GUESS_PARTS = 20
+
+
+def _delete_chunked(env: str, token: str, prefix: str, cloud_paths: list[str]) -> None:
+    """删除一批 cloud_path 各自对应的所有块 + manifest（每个最多猜
+    _MAX_GUESS_PARTS 块），一次批量 delete 调用——而不是每个 path 单独调一次。
+    """
+    ids: list[str] = []
+    for cloud_path in cloud_paths:
+        ids.extend(prefix + _part_path(cloud_path, i) for i in range(_MAX_GUESS_PARTS))
+        ids.append(prefix + cloud_path + ".meta.json")
+    try:
+        wxcloud.delete(env, token, ids)
+    except Exception as exc:
+        logger.debug("_delete_chunked: 删除失败（忽略）: %s", exc)
+
+
 def today_jst() -> str:
     """东京日期 (YYYY-MM-DD)，与 step1 的 last_run_date / 快照保持一致。"""
     return datetime.now(timezone(timedelta(hours=9))).date().isoformat()
@@ -120,11 +168,18 @@ def _clear_wal_siblings(db_path: Path) -> None:
 
 
 def backup_db(config: dict, keep_days: int = 7, db_path: Path = DB_PATH) -> Optional[str]:
-    """上传一份 db/backup/eiga-YYYYMMDD.db（gzip）作为当天备份，并删除超过 keep_days
-    天的旧备份。供 cloud 每轮开始时（pull 之后）调用，保留最近 keep_days 天的滚动备份。
+    """上传一份 db/backup/eiga-YYYYMMDD.db（gzip，按 _CHUNK_SIZE 拆块）作为当天备份，
+    并删除超过 keep_days 天的旧备份。供 cloud 每轮开始时（pull 之后）调用，保留
+    最近 keep_days 天的滚动备份。
 
-    云存储没有「列目录」接口，所以删除用确定性 fileid：按日期构造 keep_days..+30 天前的
-    备份 fileid 批量删（不存在的会被忽略）。返回备份 file_id（失败/无 DB 返回 None）。
+    之前这里是整块传一个几 MB 的 gzip 文件：库长到几十 MB 后，gzip 后也有
+    小十 MB，跨境带宽一抖就整条连接超时失败（而 push_db 传主库早就拆块传，
+    没这个问题）。现在改用 _upload_chunked 复用同一套拆块逻辑——块 0 仍沿用
+    不带 .partN 的旧路径，和之前上传的单文件备份 file_id 兼容。
+
+    云存储没有「列目录」接口，所以删除用确定性路径：按日期构造 keep_days..+30
+    天前的备份路径，连同它们可能有的所有块 + manifest 批量删（不存在的会被
+    忽略，见 _delete_chunked）。返回当天备份 file_id（失败/无 DB 返回 None）。
     """
     mp = wxcloud.mp_cfg(config)
     env = mp.get("cloud_env", "")
@@ -138,23 +193,23 @@ def backup_db(config: dict, keep_days: int = 7, db_path: Path = DB_PATH) -> Opti
     gz = gzip.compress(Path(db_path).read_bytes(), compresslevel=9)
     base = datetime.now(timezone(timedelta(hours=9))).date()  # JST
     backup_path = f"db/backup/eiga-{base.strftime('%Y%m%d')}.db"
-    fid = wxcloud.upload(env, token, backup_path, gz)
-    logger.info("backup_db: 已上传当天备份 %s (%d bytes)", backup_path, len(gz))
+    fid, manifest = _upload_chunked(env, token, backup_path, gz)
+    logger.info("backup_db: 已上传当天备份 %s (%d bytes, gzip, %d 块)",
+                backup_path, len(gz), manifest["parts"])
 
-    # 删旧备份：用 db_fileid 推出云存储前缀，构造 keep_days..+30 天前的 fileid 批量删。
+    # 删旧备份：用 db_fileid 推出云存储前缀，按天构造 keep_days..+30 天前的
+    # 备份路径，每天都连它所有块一起删（旧备份块数未知，_delete_chunked 里
+    # 猜够 _MAX_GUESS_PARTS 个足够覆盖）。
     db_fid = _db_fileid(config)
     cloud_path = _cloud_db_path(config)
     if db_fid and db_fid.endswith(cloud_path):
         prefix = db_fid[: -len(cloud_path)]  # cloud://{env}.{bucket}/
-        old_ids = [
-            prefix + f"db/backup/eiga-{(base - timedelta(days=ago)).strftime('%Y%m%d')}.db"
+        old_paths = [
+            f"db/backup/eiga-{(base - timedelta(days=ago)).strftime('%Y%m%d')}.db"
             for ago in range(keep_days, keep_days + 31)
         ]
-        try:
-            wxcloud.delete(env, token, old_ids)
-            logger.info("backup_db: 已清理 >%d 天的旧备份（候选 %d 个）", keep_days, len(old_ids))
-        except Exception as exc:
-            logger.warning("backup_db: 清理旧备份失败（忽略）: %s", exc)
+        _delete_chunked(env, token, prefix, old_paths)
+        logger.info("backup_db: 已清理 >%d 天的旧备份（候选 %d 天）", keep_days, len(old_paths))
     return fid
 
 
@@ -184,29 +239,17 @@ def push_db(config: dict, db_path: Path = DB_PATH) -> str:
     raw = Path(db_path).read_bytes()
     gz = gzip.compress(raw, compresslevel=9)
 
-    parts = [gz[i:i + _CHUNK_SIZE] for i in range(0, len(gz), _CHUNK_SIZE)] or [b""]
-    part_hashes = []
-    fid = ""
-    for i, part in enumerate(parts):
-        pf = wxcloud.upload(env, token, _part_path(cloud_path, i), part)
-        part_hashes.append(hashlib.sha256(part).hexdigest())
-        if i == 0:
-            fid = pf  # 块 0 沿用主文件路径，file_id 与旧的单文件格式兼容
-
-    # manifest：版本戳 + 块数 + 每块 sha256。pull 端先读它对比本地版本，没更新
+    # manifest 多存一个版本戳 pushed_at：pull 端先读它对比本地版本，没更新
     # 就不下载；下载完按 sha256 逐块校验，任何一块传输损坏都能立刻发现。
-    manifest = {"pushed_at": pushed_at, "parts": len(parts), "sha256": part_hashes}
-    try:
-        wxcloud.upload(env, token, cloud_path + ".meta.json",
-                       json.dumps(manifest).encode("utf-8"))
-    except Exception as exc:
-        logger.warning("push_db: meta 上传失败（不影响主库同步）: %s", exc)
+    fid, manifest = _upload_chunked(env, token, cloud_path, gz,
+                                    extra_manifest={"pushed_at": pushed_at})
+    n_parts = manifest["parts"]
 
     # 清理云端多余的旧尾块（比如库变小了、这次块数比上次少）。找不到 prefix
     # 或删除失败都不致命——顶多云存储里留几个没人再引用的孤儿块。
     if fid and fid.endswith(cloud_path):
         prefix = fid[: -len(cloud_path)]
-        stale = [prefix + _part_path(cloud_path, i) for i in range(len(parts), len(parts) + 20)]
+        stale = [prefix + _part_path(cloud_path, i) for i in range(n_parts, n_parts + 20)]
         try:
             wxcloud.delete(env, token, stale)
         except Exception as exc:
@@ -216,7 +259,7 @@ def push_db(config: dict, db_path: Path = DB_PATH) -> str:
     if fid and fid != _db_fileid(config):
         _save_db_fileid_to_config(fid)
     logger.info("push_db: %s → %s (%d → %d bytes, gzip, %d 块, v=%s)",
-                db_path, cloud_path, len(raw), len(gz), len(parts), pushed_at)
+                db_path, cloud_path, len(raw), len(gz), n_parts, pushed_at)
     return fid
 
 
