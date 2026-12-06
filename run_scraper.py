@@ -432,14 +432,29 @@ def main() -> None:
                 match_movies, generate_step2_md, enrich_all_movies,
             )
             from scraper import fetcher
-            # step2：匹配（suggest API，拿 id + 评分）
-            step2_results = match_movies(categories=("chain", "indie"), delay=5.0, resume=True)
-            # cloud 环境只为小程序填库，不生成 step2 MD。
-            if not fetcher.is_cloud():
-                generate_step2_md(step2_results)
-            # step3：对所有匹配上的区域电影抓豆瓣详情页（导演/主演/想看/看过/3 条短评），
-            # 写入 douban_details，供 step4 输出给小程序。可断点续跑、遇限流自动退避。
-            enrich_all_movies(delay=2.0)
+            # 豆瓣被封（CookieExpiredError/IPBlockedError）或其它异常都不能让
+            # 整个脚本崩掉——下面的 _finish_sync 要能跑到：把 step1 已经抓到
+            # 的新数据 push 回云端，并写 cloud_last_success_date 日期戳放行
+            # 本地（本地等的就是这个戳，见 _sync_enabled 分支）。_finish_sync
+            # 自己的注释也是这个意图（"即使被豆瓣限流中断也写"），但之前这里
+            # 没有 try/except，豆瓣一报错就直接整体抛到 main() 外，_finish_sync
+            # 根本没机会跑，当天 step1 的数据也一起丢在本地没推上去，本地侧还
+            # 会因为等不到日期戳而一直 5 分钟重试卡住。
+            try:
+                # step2：匹配（suggest API，拿 id + 评分）
+                step2_results = match_movies(categories=("chain", "indie"), delay=5.0, resume=True)
+                # cloud 环境只为小程序填库，不生成 step2 MD。
+                if not fetcher.is_cloud():
+                    generate_step2_md(step2_results)
+                # step3：对所有匹配上的区域电影抓豆瓣详情页（导演/主演/想看/看过/3 条短评），
+                # 写入 douban_details，供 step4 输出给小程序。可断点续跑、遇限流自动退避。
+                enrich_all_movies(delay=2.0)
+            except Exception as exc:
+                logger.error(
+                    "豆瓣匹配/详情抓取失败，跳过本轮剩余豆瓣步骤继续流程"
+                    "（step1 数据仍会照常 push；豆瓣部分留给下次续跑/本地处理）: %s",
+                    exc,
+                )
 
         if not all_movies:
             logger.warning("未抓取到任何排期数据。使用演示数据代替。")
@@ -466,8 +481,14 @@ def main() -> None:
     # WeChat 公众号 briefing: 院線映画 + 小众映画 (top 5 each, douban_score > 0).
     # Enrich first so douban_details has director/cast/genre/want/watched/reviews
     # with reviewer IDs, then render the final MD.
+    # 豆瓣被封时同样不能让这里崩掉——下面的简报生成 / _finish_sync（push） /
+    # step4 导出上传都得照常跑，缺的只是这批电影这次没刷到更详细的豆瓣信息
+    # （director/cast/短评留旧值或空，下次再补），不该连累当天其它产物全丢。
     logger.info("正在抽取豆瓣详细信息 (top 5 院线 + top 5 小众)...")
-    enrich_for_briefing(top_n=5, delay=2.0)
+    try:
+        enrich_for_briefing(top_n=5, delay=2.0)
+    except Exception as exc:
+        logger.error("豆瓣详情抽取失败，跳过（简报仍会用已有数据生成）: %s", exc)
 
     # 电影日和 板块需要 eiga.com 评论 + DeepL 翻译。每天最多翻译 top-5 部电影 × 3 条评论。
     try:
