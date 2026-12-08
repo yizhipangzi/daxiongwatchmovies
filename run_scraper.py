@@ -442,7 +442,16 @@ def main() -> None:
             # 会因为等不到日期戳而一直 5 分钟重试卡住。
             try:
                 # step2：匹配（suggest API，拿 id + 评分）
-                step2_results = match_movies(categories=("chain", "indie"), delay=5.0, resume=True)
+                try:
+                    step2_results = match_movies(categories=("chain", "indie"), delay=5.0, resume=True)
+                except Exception:
+                    # 匹配中途被封：已匹配的结果都已写库，MD 仍从库里生成，不能丢。
+                    if not fetcher.is_cloud():
+                        try:
+                            generate_step2_md(None)
+                        except Exception as md_exc:
+                            logger.error("step2 MD 生成失败: %s", md_exc)
+                    raise
                 # cloud 环境只为小程序填库，不生成 step2 MD。
                 if not fetcher.is_cloud():
                     generate_step2_md(step2_results)
