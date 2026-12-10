@@ -24,10 +24,10 @@ if not DB.exists():
 conn = sqlite3.connect(str(DB))
 conn.row_factory = sqlite3.Row
 
-# Determine latest snapshot date
-row = conn.execute("SELECT snapshot_date FROM movie_snapshots ORDER BY snapshot_date DESC LIMIT 1").fetchone()
-if not row:
-    print("No movie snapshots found in DB. Nothing to generate.")
+# 最近一次有上映确认的日期（screenings.last_seen）；排名/类别在 movies 表。
+row = conn.execute("SELECT MAX(last_seen) FROM screenings").fetchone()
+if not row or not row[0]:
+    print("No screenings found in DB. Nothing to generate.")
     conn.close()
     raise SystemExit(1)
 
@@ -35,7 +35,9 @@ snapshot_date = row[0]
 
 def generate_step1():
     rows = conn.execute(
-        "SELECT s.rank, s.movie_id, s.category, m.title_jp FROM movie_snapshots s JOIN movies m ON s.movie_id=m.movie_id WHERE s.snapshot_date=? ORDER BY s.rank",
+        "SELECT m.rank, m.movie_id, m.category, m.title_jp FROM movies m "
+        "WHERE m.rank IS NOT NULL AND m.movie_id IN (SELECT movie_id FROM screenings WHERE last_seen=?) "
+        "ORDER BY m.rank",
         (snapshot_date,)
     ).fetchall()
     lines = [f"# Step1: 片单快照 ({snapshot_date})", "", "| 排名 | Movie ID | 标题(JP) | 类别 |", "|---|---:|---|---|"]

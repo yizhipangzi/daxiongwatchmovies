@@ -110,6 +110,149 @@ def _delete_chunked(env: str, token: str, prefix: str, cloud_paths: list[str]) -
         logger.debug("_delete_chunked: 删除失败（忽略）: %s", exc)
 
 
+# ── 按块差分（format 2）────────────────────────────────────────────────────────
+# 原始 sqlite 文件按固定 _BLOCK_SIZE 切块，每块独立 gzip，以「原始块内容的
+# sha256」为文件名存进 db/blocks/（内容寻址）。manifest(.meta.json) 只记块哈希
+# 列表。push 时和云端旧 manifest 对比，只传新增哈希的块；pull 时本地已有的相同块
+# 直接复用，只下缺的块。sqlite 按页定位、每天新增行多落在文件尾部，所以大部分块
+# 哈希不变。
+_BLOCK_SIZE = 1 << 20  # 1MiB 原始数据（gzip 后约 300KB），单块上传很快
+_BACKUP_INDEX = "db/backup/index.json"  # {日期: [该日备份引用的块哈希]}，保护备份引用的块不被 GC
+
+
+def _block_path(cloud_path: str, h: str) -> str:
+    d = cloud_path.rsplit("/", 1)[0] if "/" in cloud_path else ""
+    return f"{d}/blocks/{h[:32]}.gz" if d else f"blocks/{h[:32]}.gz"
+
+
+def _cloud_prefix(fileid: str, cloud_path: str) -> str:
+    """从 cloud://env.bucket/db/eiga.db 推出 cloud://env.bucket/ 前缀。"""
+    if not (fileid and fileid.endswith(cloud_path)):
+        raise RuntimeError(f"无法从 file_id 推出云存储前缀: {fileid!r} / {cloud_path!r}")
+    return fileid[: -len(cloud_path)]
+
+
+def _split_blocks(raw: bytes, size: int = _BLOCK_SIZE) -> list[bytes]:
+    return [raw[i:i + size] for i in range(0, len(raw), size)] or [b""]
+
+
+def _read_manifest(env: str, token: str, meta_fileid: str) -> Optional[dict]:
+    """读云端 manifest；不存在 / 读失败返回 None。"""
+    try:
+        return json.loads(wxcloud.download(env, token, meta_fileid))
+    except Exception as exc:
+        logger.debug("读取 manifest 失败 (%s): %s", meta_fileid, exc)
+        return None
+
+
+def _read_backup_index(env: str, token: str, prefix: str) -> Optional[dict]:
+    """备份索引：不存在返回 {}；读取失败（网络等）返回 None（调用方应保守跳过 GC）。"""
+    try:
+        return json.loads(wxcloud.download(env, token, prefix + _BACKUP_INDEX))
+    except wxcloud.CloudFileNotFound:
+        return {}
+    except Exception as exc:
+        logger.warning("读取备份索引失败，本轮跳过块清理: %s", exc)
+        return None
+
+
+def _delete_blocks(env: str, token: str, prefix: str, cloud_path: str, hashes) -> None:
+    ids = [prefix + _block_path(cloud_path, h) for h in hashes]
+    for i in range(0, len(ids), 200):
+        try:
+            wxcloud.delete(env, token, ids[i:i + 200])
+        except Exception as exc:
+            logger.debug("删除旧块失败（忽略，只是云端多留孤儿块）: %s", exc)
+
+
+def _assemble_blocks(env: str, token: str, prefix: str, cloud_path: str,
+                     manifest: dict, local_raw: bytes = b"") -> bytes:
+    """按 format-2 manifest 拼回完整原始库：本地已有的相同块直接复用，缺的才下载。"""
+    size = manifest.get("block_size") or _BLOCK_SIZE
+    have = {hashlib.sha256(b).hexdigest(): b for b in _split_blocks(local_raw, size)} if local_raw else {}
+    out, downloaded = [], 0
+    for h in manifest["blocks"]:
+        blk = have.get(h)
+        if blk is None:
+            gz = wxcloud.download(env, token, prefix + _block_path(cloud_path, h))
+            blk = gzip.decompress(gz)
+            if hashlib.sha256(blk).hexdigest() != h:
+                raise RuntimeError(f"块 {h[:12]} sha256 校验不符（传输损坏）")
+            have[h] = blk
+            downloaded += 1
+        out.append(blk)
+    content = b"".join(out)
+    want = manifest.get("raw_sha256")
+    if len(content) != manifest.get("raw_size", len(content)) or (
+            want and hashlib.sha256(content).hexdigest() != want):
+        raise RuntimeError("拼回的库整体校验不符")
+    logger.info("pull_db: 共 %d 块，下载 %d 块，复用本地 %d 块",
+                len(manifest["blocks"]), downloaded, len(manifest["blocks"]) - downloaded)
+    return content
+
+
+# ── 同步前裁剪 ────────────────────────────────────────────────────────────────
+
+_SCAN_LOG_KEEP_DAYS = 7
+_VACUUM_MIN_FREE_BYTES = 1_000_000  # 空闲页超过这么多才 VACUUM（VACUUM 会改写整个文件，破坏块差分）
+
+
+def prune_db(db_path: Path = DB_PATH) -> dict:
+    """push 前裁掉不影响任何功能的冗余数据，缩小需要同步的库：
+
+      - theater_scan_log：只用「今天」做断点续扫，留 _SCAN_LOG_KEEP_DAYS 天
+      - douban_matches_history / imdb_score_history：只保留真正的分数变化点
+        （去掉 <=0 和与前一条相同的行；与 scripts/cleanup_score_history.py 同口径，
+        幂等。旧版本每天写一行，云端库里可能还残留大量冗余）
+
+    返回 {表名: 删除行数}。任何失败只记日志，不影响 push。
+    """
+    deleted: dict = {}
+    if not Path(db_path).exists():
+        return deleted
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        def _exists(t: str) -> bool:
+            return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                (t,)).fetchone() is not None
+
+        def _run(label: str, sql: str, params=()) -> None:
+            try:
+                n = conn.execute(sql, params).rowcount
+                if n > 0:
+                    deleted[label] = deleted.get(label, 0) + n
+            except Exception as exc:
+                logger.warning("prune_db: %s 失败（忽略）: %s", label, exc)
+
+        if _exists("theater_scan_log"):
+            _run("theater_scan_log", "DELETE FROM theater_scan_log WHERE scan_date < ?",
+                 ((today - timedelta(days=_SCAN_LOG_KEEP_DAYS)).isoformat(),))
+        for table, col in (("douban_matches_history", "douban_score"),
+                           ("imdb_score_history", "imdb_score")):
+            if not _exists(table):
+                continue
+            _run(table, f"DELETE FROM {table} WHERE {col} IS NULL OR {col} <= 0")
+            _run(table, f"""DELETE FROM {table} WHERE rowid IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, {col} AS s,
+                               LAG({col}) OVER (PARTITION BY movie_id ORDER BY snapshot_at) AS p
+                        FROM {table}) WHERE p IS NOT NULL AND s = p)""")
+        conn.commit()
+        free = (conn.execute("PRAGMA freelist_count").fetchone()[0]
+                * conn.execute("PRAGMA page_size").fetchone()[0])
+        if free >= _VACUUM_MIN_FREE_BYTES:
+            conn.execute("VACUUM")
+            logger.info("prune_db: VACUUM 回收约 %.1f MB", free / 1e6)
+    except Exception as exc:
+        logger.warning("prune_db 跳过: %s", exc)
+    finally:
+        conn.close()
+    if deleted:
+        logger.info("prune_db: 清理冗余行 %s", deleted)
+    return deleted
+
+
 def today_jst() -> str:
     """东京日期 (YYYY-MM-DD)，与 step1 的 last_run_date / 快照保持一致。"""
     return datetime.now(timezone(timedelta(hours=9))).date().isoformat()
@@ -167,6 +310,28 @@ def _clear_wal_siblings(db_path: Path) -> None:
                 pass
 
 
+def _backup_by_manifest(env: str, token: str, db_fid: str, cloud_path: str, cur: dict,
+                        backup_path: str, base, keep_days: int) -> Optional[str]:
+    """format-2 备份：复制 manifest + 登记索引 + 回收过期备份独占的块。失败返回 None。"""
+    prefix = _cloud_prefix(db_fid, cloud_path)
+    idx = _read_backup_index(env, token, prefix)
+    if idx is None:
+        return None
+    day = base.strftime("%Y%m%d")
+    idx[day] = list(cur["blocks"])
+    expired = [d for d in idx
+               if (base - datetime.strptime(d, "%Y%m%d").date()).days >= keep_days]
+    expired_blocks = {h for d in expired for h in idx.pop(d)}
+    wxcloud.upload(env, token, _BACKUP_INDEX, json.dumps(idx).encode("utf-8"))
+    fid = wxcloud.upload(env, token, backup_path + ".meta.json",
+                         json.dumps({**cur, "backup_of": cloud_path}).encode("utf-8"))
+    live = set(cur["blocks"]) | {h for v in idx.values() for h in v}
+    _delete_blocks(env, token, prefix, cloud_path, expired_blocks - live)
+    logger.info("backup_db: 已登记当天备份 %s（引用 %d 块，未传数据；回收过期块 %d 个）",
+                backup_path, len(cur["blocks"]), len(expired_blocks - live))
+    return fid
+
+
 def backup_db(config: dict, keep_days: int = 7, db_path: Path = DB_PATH) -> Optional[str]:
     """上传一份 db/backup/eiga-YYYYMMDD.db（gzip，按 _CHUNK_SIZE 拆块）作为当天备份，
     并删除超过 keep_days 天的旧备份。供 cloud 每轮开始时（pull 之后）调用，保留
@@ -189,13 +354,24 @@ def backup_db(config: dict, keep_days: int = 7, db_path: Path = DB_PATH) -> Opti
         logger.warning("backup_db: 本地 DB 不存在，跳过备份")
         return None
     token = wxcloud.get_access_token(config)
-    _checkpoint_wal(db_path)
-    gz = gzip.compress(Path(db_path).read_bytes(), compresslevel=9)
     base = datetime.now(timezone(timedelta(hours=9))).date()  # JST
     backup_path = f"db/backup/eiga-{base.strftime('%Y%m%d')}.db"
-    fid, manifest = _upload_chunked(env, token, backup_path, gz)
-    logger.info("backup_db: 已上传当天备份 %s (%d bytes, gzip, %d 块)",
-                backup_path, len(gz), manifest["parts"])
+    db_fid = _db_fileid(config)
+    cloud_path = _cloud_db_path(config)
+    cur = _read_manifest(env, token, db_fid + ".meta.json") if db_fid else None
+    if cur and cur.get("format") == 2:
+        # 块是内容寻址、不可变的：备份 = 把当前 manifest 复制一份 + 在索引里登记
+        # 它引用的块（防止 push 的 GC 删掉），不用再传整库。
+        fid = _backup_by_manifest(env, token, db_fid, cloud_path, cur, backup_path,
+                                  base, keep_days)
+        if fid is None:
+            return None
+    else:
+        _checkpoint_wal(db_path)
+        gz = gzip.compress(Path(db_path).read_bytes(), compresslevel=9)
+        fid, manifest = _upload_chunked(env, token, backup_path, gz)
+        logger.info("backup_db: 已上传当天备份 %s (%d bytes, gzip, %d 块)",
+                    backup_path, len(gz), manifest["parts"])
 
     # 删旧备份：用 db_fileid 推出云存储前缀，按天构造 keep_days..+30 天前的
     # 备份路径，每天都连它所有块一起删（旧备份块数未知，_delete_chunked 里
@@ -216,9 +392,10 @@ def backup_db(config: dict, keep_days: int = 7, db_path: Path = DB_PATH) -> Opti
 def push_db(config: dict, db_path: Path = DB_PATH) -> str:
     """上传本地 eiga.db 到云存储，返回 file_id。
 
-    大文件按 _CHUNK_SIZE 拆块分别上传，每块独立重试（见模块顶部注释），跨境
-    带宽有限时比整块传输更抗抖动。manifest(.meta.json) 记录版本戳 + 块数 +
-    每块 sha256，供 pull 端跳过未更新的库、按块校验并拼回原文件。
+    按块差分（见「按块差分」一节）：先 prune_db 裁掉冗余，再把库切成 1MiB 块，
+    只上传云端旧 manifest 里没有的块，最后写 manifest（提交点）。manifest 写成功
+    才算 push 成功；中途失败云端仍是完整的旧版本（新块只是多出来的孤儿，下次
+    push 会复用/覆盖同名块）。pull 端先读 manifest 的版本戳，没更新就不下载。
     """
     mp = wxcloud.mp_cfg(config)
     env = mp.get("cloud_env", "")
@@ -228,39 +405,62 @@ def push_db(config: dict, db_path: Path = DB_PATH) -> str:
         raise RuntimeError(f"本地 DB 不存在: {db_path}")
     token = wxcloud.get_access_token(config)
     cloud_path = _cloud_db_path(config)
-    # 写入本次推送版本戳（随库上传 + 单独 meta 文件，供 pull 端先对比再决定是否下整库）
+    meta_path = cloud_path + ".meta.json"
+    prune_db(db_path)
     pushed_at = repr(time.time())
     _set_run_state(db_path, _PUSHED_KEY, pushed_at)
     _checkpoint_wal(db_path)  # 把 WAL 合并进主库，避免漏掉最近提交
-    # gzip 压缩再传：SQLite 压缩率高，几 MB 能压到几百 KB，避免 COS 因传太慢
-    # 报 UserNetworkTooSlow（文件越小越快传完）。pull 端按 gzip 魔数自动解压。
-    # compresslevel=9（原 6）：同样的一次性 CPU 换更小的传输体积，对偶尔跑一次
-    # 的同步来说很划算。
     raw = Path(db_path).read_bytes()
-    gz = gzip.compress(raw, compresslevel=9)
+    blocks = _split_blocks(raw)
+    hashes = [hashlib.sha256(b).hexdigest() for b in blocks]
 
-    # manifest 多存一个版本戳 pushed_at：pull 端先读它对比本地版本，没更新
-    # 就不下载；下载完按 sha256 逐块校验，任何一块传输损坏都能立刻发现。
-    fid, manifest = _upload_chunked(env, token, cloud_path, gz,
-                                    extra_manifest={"pushed_at": pushed_at})
-    n_parts = manifest["parts"]
+    # 云端旧 manifest：format 2 → 它的块云端已有，跳过；读不到/旧格式 → 全传。
+    old_fid = _db_fileid(config)
+    old = _read_manifest(env, token, old_fid + ".meta.json") if old_fid else None
+    old_hashes = set(old["blocks"]) if old and old.get("format") == 2 else set()
 
-    # 清理云端多余的旧尾块（比如库变小了、这次块数比上次少）。找不到 prefix
-    # 或删除失败都不致命——顶多云存储里留几个没人再引用的孤儿块。
-    if fid and fid.endswith(cloud_path):
-        prefix = fid[: -len(cloud_path)]
-        stale = [prefix + _part_path(cloud_path, i) for i in range(n_parts, n_parts + 20)]
-        try:
-            wxcloud.delete(env, token, stale)
-        except Exception as exc:
-            logger.debug("push_db: 清理旧尾块失败（忽略）: %s", exc)
+    by_hash = dict(zip(hashes, blocks))
+    todo = [h for h in dict.fromkeys(hashes) if h not in old_hashes]
+    for n, h in enumerate(todo, 1):
+        wxcloud.upload(env, token, _block_path(cloud_path, h),
+                       gzip.compress(by_hash[h], compresslevel=9))
+    sent = sum(len(by_hash[h]) for h in todo)
 
-    # 同一路径上传 file_id 稳定；首次拿到就回写 config 方便以后 pull。
-    if fid and fid != _db_fileid(config):
+    manifest = {"format": 2, "pushed_at": pushed_at, "block_size": _BLOCK_SIZE,
+                "raw_size": len(raw), "raw_sha256": hashlib.sha256(raw).hexdigest(),
+                "blocks": hashes}
+    meta_fid = wxcloud.upload(env, token, meta_path, json.dumps(manifest).encode("utf-8"))
+    fid = meta_fid[: -len(".meta.json")] if meta_fid.endswith(".meta.json") else old_fid
+    if fid and fid != old_fid:
         _save_db_fileid_to_config(fid)
-    logger.info("push_db: %s → %s (%d → %d bytes, gzip, %d 块, v=%s)",
-                db_path, cloud_path, len(raw), len(gz), n_parts, pushed_at)
+    logger.info("push_db: %s → %s (%d bytes, %d 块，本次上传 %d 块≈%.1fMB原始, v=%s)",
+                db_path, cloud_path, len(raw), len(hashes), len(todo), sent / 1e6, pushed_at)
+
+    _gc_after_push(env, token, fid, cloud_path, old, set(hashes))
     return fid
+
+
+def _gc_after_push(env: str, token: str, fid: str, cloud_path: str,
+                   old: Optional[dict], new_hashes: set) -> None:
+    """manifest 已提交后清理云端不再引用的东西；失败只留孤儿文件，不影响同步。"""
+    if not (fid and fid.endswith(cloud_path)):
+        return
+    prefix = fid[: -len(cloud_path)]
+    try:
+        if old and old.get("format") == 2:
+            stale = set(old["blocks"]) - new_hashes
+            if stale:
+                idx = _read_backup_index(env, token, prefix)
+                if idx is not None:  # 读不到备份索引就不删（可能误删备份引用的块）
+                    protected = {h for v in idx.values() for h in v}
+                    _delete_blocks(env, token, prefix, cloud_path, stale - protected)
+        elif old and old.get("parts"):
+            # 旧格式（整库 gzip 切块）迁移：块 0 在主路径，其余 .partN；
+            # 删掉避免旧版本客户端误读半截数据。
+            wxcloud.delete(env, token, [prefix + _part_path(cloud_path, i)
+                                        for i in range(old["parts"])])
+    except Exception as exc:
+        logger.debug("push_db: 清理旧块失败（忽略）: %s", exc)
 
 
 def _snapshot_manual_data(db_path: Path) -> dict:
@@ -483,22 +683,27 @@ def pull_db(config: dict, db_path: Path = DB_PATH) -> bool:
     except Exception as exc:
         logger.debug("pull_db: 读 meta 失败，按旧的单文件格式下载: %s", exc)
 
-    n_parts = (manifest or {}).get("parts") or 1
-    part_hashes = (manifest or {}).get("sha256") or []
     try:
-        chunks = []
-        for i in range(n_parts):
-            part = wxcloud.download(env, token, _part_fileid(fileid, i))
-            if i < len(part_hashes) and hashlib.sha256(part).hexdigest() != part_hashes[i]:
-                raise RuntimeError(f"第 {i+1}/{n_parts} 块 sha256 校验不符（传输损坏）")
-            chunks.append(part)
-        content = b"".join(chunks)
+        if manifest and manifest.get("format") == 2:
+            local_raw = Path(db_path).read_bytes() if Path(db_path).exists() else b""
+            content = _assemble_blocks(env, token, _cloud_prefix(fileid, _cloud_db_path(config)),
+                                       _cloud_db_path(config), manifest, local_raw)
+        else:
+            n_parts = (manifest or {}).get("parts") or 1
+            part_hashes = (manifest or {}).get("sha256") or []
+            chunks = []
+            for i in range(n_parts):
+                part = wxcloud.download(env, token, _part_fileid(fileid, i))
+                if i < len(part_hashes) and hashlib.sha256(part).hexdigest() != part_hashes[i]:
+                    raise RuntimeError(f"第 {i+1}/{n_parts} 块 sha256 校验不符（传输损坏）")
+                chunks.append(part)
+            content = b"".join(chunks)
+            # 按 gzip 魔数（1f 8b）自动解压；旧的未压缩文件（裸 sqlite）原样用，兼容过渡。
+            if content[:2] == b"\x1f\x8b":
+                content = gzip.decompress(content)
     except Exception as exc:
         logger.warning("pull_db: 下载失败（可能云上还没有，或跨境网络抖动），跳过: %s", exc)
         return False
-    # 按 gzip 魔数（1f 8b）自动解压；旧的未压缩文件（裸 sqlite）原样用，兼容过渡。
-    if content[:2] == b"\x1f\x8b":
-        content = gzip.decompress(content)
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     # 覆盖前快照本地人工干预数据，覆盖后回灌（见 _snapshot/_restore_manual_data）。
     manual_snap = _snapshot_manual_data(db_path)

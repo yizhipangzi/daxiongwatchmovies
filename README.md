@@ -6,9 +6,9 @@
 
 - Step1（pipeline/step1_eiga.py）
   - 仅使用 eiga.com 抓取：登记东京影院（theaters）并抓取正在上映的电影（movies、screenings）。
-  - 分类与快照：master movies 表在首次遇见电影时写入主记录；每次抓排行会向 movie_snapshots 写入当天的排名快照（snapshot_date, rank, movie_id），Step1 输出基于该快照生成 MD。小众/院线的判定规则见下文。
+  - 分类与排名：master movies 表在首次遇见电影时写入主记录；每次抓取后按上映馆数重算 movies.category / movies.rank；当天上映的电影由 screenings.last_seen 确定，Step1 输出基于它们生成 MD。小众/院线的判定规则见下文。
   - 记录 run_state.last_run_date（以日本时区 JST），当天已成功抓取则跳过当日重复抓取。
-  - 数据库存于 data/eiga.db（SQLite），包含 tables: theaters, movies, screenings, movie_snapshots, run_state。
+  - 数据库存于 data/eiga.db（SQLite），包含 tables: theaters, movies, screenings, run_state。
 
 - Step2（pipeline/step2_douban.py）
   - 在 Douban 上匹配电影并抓取评分/短评，结果写入 douban_matches，并保存历史快照到 douban_matches_history。
@@ -103,7 +103,7 @@ douban_url 为空 → 删除该电影的 match 记录，下次 step2 会重新�
 - 说明与影响：
   - 该规则不再依赖地理区域关键字（以前基于地区关键词判断的小众逻辑已废弃）。
   - Step1 在生成 MD 时会展示该电影的所有已知上映影院（不再受地区限制），避免出现“电影没有写上映影院”的遗漏情况。
-  - movie_snapshots 保存的是按排名的快照：snapshot_date, rank, movie_id（movie_id 对应 master movies 表的主键）。Step1 的 MD 输出基于该快照和 master 表的元数据（片名/原题/年份/国家）生成。
+  - movies.rank / movies.category 保存当天按上映馆数算出的排名和类别（当天上映集合由 screenings.last_seen 确定）。Step1 的 MD 输出基于它们和 master 表的元数据（片名/原题/年份/国家）生成。
 
 
 工作流建议

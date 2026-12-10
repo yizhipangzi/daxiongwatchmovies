@@ -26,6 +26,10 @@ _META_TIMEOUT = 30        # 申请上传/下载地址、取 token
 _TRANSFER_TIMEOUT = 300   # 实际传文件（几 MB 跨境）
 
 
+class CloudFileNotFound(RuntimeError):
+    """云存储里没有这个文件（不重试）。"""
+
+
 def mp_cfg(config: dict) -> dict:
     return (config or {}).get("miniprogram", {}) or {}
 
@@ -148,10 +152,12 @@ def download(env: str, token: str, fileid: str,
                 raise RuntimeError(f"batchdownloadfile 失败: {meta}")
             fl = meta.get("file_list") or []
             if not fl or fl[0].get("status") != 0 or not fl[0].get("download_url"):
-                raise RuntimeError(f"下载地址获取失败: {meta}")
+                raise CloudFileNotFound(f"下载地址获取失败（文件不存在？）: {meta}")
             r = requests.get(fl[0]["download_url"], timeout=timeout)
             r.raise_for_status()
             return r.content
+        except CloudFileNotFound:
+            raise
         except Exception as exc:
             last = exc
             logger.warning("云存储下载第 %d/%d 次失败: %s", attempt, _RETRIES, exc)

@@ -105,14 +105,6 @@ def _get_db() -> sqlite3.Connection:
             FOREIGN KEY (movie_id) REFERENCES movies(movie_id),
             FOREIGN KEY (theater_id) REFERENCES theaters(theater_id)
         );
-        CREATE TABLE IF NOT EXISTS movie_snapshots (
-            snapshot_date TEXT NOT NULL,
-            rank INTEGER NOT NULL,
-            movie_id TEXT NOT NULL,
-            category TEXT,
-            PRIMARY KEY (snapshot_date, rank),
-            FOREIGN KEY (movie_id) REFERENCES movies(movie_id)
-        );
         CREATE TABLE IF NOT EXISTS run_state (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -158,6 +150,9 @@ def _get_db() -> sqlite3.Connection:
         conn.execute("ALTER TABLE screenings ADD COLUMN last_seen TEXT")
     except Exception:
         pass
+    # movie_snapshots 已废弃：category/rank 直接存在 movies 表，当天结果由
+    # screenings.last_seen 还原。清掉老库里残留的表。
+    conn.execute("DROP TABLE IF EXISTS movie_snapshots")
     conn.commit()
     return conn
 
@@ -988,10 +983,13 @@ def scrape_movies(delay: float = 0.5, scrape_showtimes: bool = True) -> dict:
             today_jst_date = datetime.now(JST).date()
             if last_date == today_jst_date:
                 logger.info("Step1: already ran today (JST=%s), skipping scrape_movies.", last)
-                # Load today's snapshot from movie_snapshots and assemble results
+                # 今天确认过上映的电影 = screenings.last_seen=today；category/rank
+                # 是上一轮写在 movies 表里的。
                 conn2 = _get_db()
                 snaps = conn2.execute(
-                    "SELECT rank, movie_id, category FROM movie_snapshots WHERE snapshot_date=? ORDER BY rank",
+                    """SELECT rank, movie_id, category FROM movies
+                       WHERE movie_id IN (SELECT movie_id FROM screenings WHERE last_seen=?)
+                         AND rank IS NOT NULL ORDER BY rank""",
                     (last,)
                 ).fetchall()
                 out = {"chain": [], "indie": [], "other": []}
@@ -1101,7 +1099,7 @@ def scrape_movies(delay: float = 0.5, scrape_showtimes: bool = True) -> dict:
         logger.info("[%d/%d] %s (%s): %d movie section(s)",
                     i, len(all_active), theater_name, tid, len(sections))
 
-    # 二遍统一算 category/rank/movie_snapshots：从 screenings 里今天被确认过
+    # 二遍统一算 category/rank：从 screenings 里今天被确认过
     # (last_seen=today) 的 (movie, theater) 对重建「今天谁在哪些馆上映」，这样
     # 不管本轮是一口气跑完还是分多次续跑完成，结果都是完整、一致的。
     today_pairs = conn.execute(
@@ -1112,8 +1110,7 @@ def scrape_movies(delay: float = 0.5, scrape_showtimes: bool = True) -> dict:
         movie_theaters.setdefault(r["movie_id"], set()).add(r["theater_id"])
 
     # rank: 廃止した東京榜単の代わりに、上映館数が多い順（同数は movie_id 昇順で
-    # 安定ソート）で付け直す。無料で使える人気の目安であり、movie_snapshots の
-    # PRIMARY KEY (snapshot_date, rank) の一意性も自然に保てる。
+    # 安定ソート）で付け直す。無料で使える人気の目安。
     ranked_ids = sorted(movie_theaters.keys(),
                         key=lambda mid: (-len(movie_theaters[mid]), mid))
 
@@ -1123,10 +1120,6 @@ def scrape_movies(delay: float = 0.5, scrape_showtimes: bool = True) -> dict:
         category = "chain" if (tids_for_movie & chain_tids) else "indie"
 
         conn.execute("UPDATE movies SET category=?, rank=? WHERE movie_id=?", (category, rank, mid))
-        conn.execute(
-            "INSERT OR REPLACE INTO movie_snapshots (snapshot_date, rank, movie_id, category) VALUES (?,?,?,?)",
-            (today_jst, rank, mid, category),
-        )
         row = conn.execute("SELECT * FROM movies WHERE movie_id=?", (mid,)).fetchone()
         if not row:
             continue
@@ -1351,7 +1344,7 @@ def remap_unlisted_id(old_id: str, new_id: str, delay: float = 0.5) -> dict:
       2. Fetches fresh metadata from eiga.com using new_id.
       3. Inserts a new movies row (new_id) with the real metadata, preserving
          category / screening / showtime / douban data from the old row.
-      4. Re-parents all child rows (screenings, showtimes, snapshots,
+      4. Re-parents all child rows (screenings, showtimes,
          douban_matches, douban_details, douban_matches_history,
          douban_skip_list, eiga_reviews) to new_id.
       5. Deletes the old 99999xxx row.
@@ -1402,7 +1395,7 @@ def remap_unlisted_id(old_id: str, new_id: str, delay: float = 0.5) -> dict:
     )
 
     # Re-parent all child tables (SQLite FKs are advisory; update manually).
-    for table in ("screenings", "showtimes", "movie_snapshots",
+    for table in ("screenings", "showtimes",
                   "douban_matches", "douban_details", "douban_matches_history",
                   "douban_skip_list", "eiga_reviews", "tiff_films"):
         try:
@@ -1494,13 +1487,6 @@ def merge_movie_ids(old_id: str, new_id: str) -> dict:
             moved[table] = cur.rowcount
         except Exception:
             pass  # table may not exist in older DBs
-
-    # movie_snapshots: movie_id isn't part of the PK (snapshot_date, rank), so
-    # re-parenting can't collide — just move everything over.
-    try:
-        conn.execute("UPDATE movie_snapshots SET movie_id=? WHERE movie_id=?", (new_id, old_id))
-    except Exception:
-        pass
 
     # Single-row-per-movie tables (PK = movie_id): keep new_id's row if it has
     # one, otherwise adopt old_id's.
